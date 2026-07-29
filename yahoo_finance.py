@@ -2,8 +2,10 @@
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import Optional
 
+import pandas as pd
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,55 @@ def find_ticker(query: str) -> Optional[str]:
     return None
 
 
+# ── Технічні індикатори ───────────────────────────────────────────────────────
+
+def _calc_rsi(close: pd.Series, n: int = 14) -> Optional[float]:
+    if len(close) < n + 1:
+        return None
+    diff = close.diff()
+    gain = diff.clip(lower=0).rolling(n).mean()
+    loss = (-diff.clip(upper=0)).rolling(n).mean()
+    rs = gain / loss
+    rsi_val = (100 - 100 / (1 + rs)).iloc[-1]
+    return round(float(rsi_val), 1) if not pd.isna(rsi_val) else None
+
+
+def _rsi_label(rsi: float) -> str:
+    if rsi > 70:   return "перекуплений ⚠️"
+    if rsi > 55:   return "сильний"
+    if rsi > 45:   return "нейтральний"
+    if rsi > 30:   return "слабкий"
+    return "перепроданий ⚠️"
+
+
+def _calc_macd(close: pd.Series) -> Optional[tuple[float, float, float]]:
+    if len(close) < 35:
+        return None
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    signal = macd.ewm(span=9, adjust=False).mean()
+    hist = macd - signal
+    v = [macd.iloc[-1], signal.iloc[-1], hist.iloc[-1]]
+    if any(pd.isna(x) for x in v):
+        return None
+    return round(float(v[0]), 4), round(float(v[1]), 4), round(float(v[2]), 4)
+
+
+def _calc_bb_pos(close: pd.Series, n: int = 20) -> Optional[float]:
+    """Позиція ціни всередині смуг Боллінджера (0%=нижня, 100%=верхня)."""
+    if len(close) < n:
+        return None
+    ma = close.rolling(n).mean()
+    std = close.rolling(n).std()
+    upper = (ma + 2 * std).iloc[-1]
+    lower = (ma - 2 * std).iloc[-1]
+    curr = close.iloc[-1]
+    if upper == lower:
+        return None
+    return round((curr - lower) / (upper - lower) * 100, 1)
+
+
 def _fetch_sync(ticker_str: str) -> Optional[dict]:
     """Синхронний запит до Yahoo Finance (запускається у thread)."""
     try:
@@ -83,40 +134,56 @@ def _fetch_sync(ticker_str: str) -> Optional[dict]:
             return None
 
         close = hist["Close"]
-        high = hist["High"]
-        low = hist["Low"]
+        high  = hist["High"]
+        low   = hist["Low"]
 
-        current = float(close.iloc[-1])
+        current  = float(close.iloc[-1])
         prev_day = float(close.iloc[-2])
 
-        # Ціна ~7 торгових днів тому
-        idx_7d = max(0, len(close) - 6)
-        price_7d = float(close.iloc[idx_7d])
-
-        # Ціна ~30 торгових днів тому
+        idx_7d  = max(0, len(close) - 6)
         idx_30d = max(0, len(close) - 23)
-        price_30d = float(close.iloc[idx_30d])
-
-        # Ціна ~1 рік тому (перший запис)
-        price_1y = float(close.iloc[0])
 
         def chg(old: float) -> Optional[float]:
             return (current - old) / old * 100 if old else None
 
+        # ── Технічні індикатори ──────────────────────────────────────────
+        rsi      = _calc_rsi(close)
+        macd_res = _calc_macd(close)
+        bb_pos   = _calc_bb_pos(close)
+
+        # ── Новини ──────────────────────────────────────────────────────
+        news_headlines: list[str] = []
+        try:
+            raw_news = t.news or []
+            for n in raw_news[:3]:
+                title = n.get("title", "")
+                pub   = n.get("publisher", "")
+                ts    = n.get("providerPublishTime")
+                date_s = datetime.fromtimestamp(ts).strftime("%d.%m") if ts else ""
+                if title:
+                    news_headlines.append(f"{title} ({pub}, {date_s})" if pub else title)
+        except Exception:
+            pass
+
         info = TICKER_INFO.get(ticker_str, {})
 
         return {
-            "ticker": ticker_str,
-            "name_uk": info.get("name_uk", ticker_str),
-            "name_en": info.get("name_en", ticker_str),
-            "unit": info.get("unit", "USD"),
+            "ticker":    ticker_str,
+            "name_uk":   info.get("name_uk", ticker_str),
+            "name_en":   info.get("name_en", ticker_str),
+            "unit":      info.get("unit", "USD"),
             "current_price": current,
-            "change_24h": chg(prev_day),
-            "change_7d": chg(price_7d),
-            "change_30d": chg(price_30d),
-            "change_1y": chg(price_1y),
+            "change_24h":    chg(prev_day),
+            "change_7d":     chg(float(close.iloc[idx_7d])),
+            "change_30d":    chg(float(close.iloc[idx_30d])),
+            "change_1y":     chg(float(close.iloc[0])),
             "high_52w": float(high.max()),
-            "low_52w": float(low.min()),
+            "low_52w":  float(low.min()),
+            # індикатори
+            "rsi":      rsi,
+            "macd":     macd_res,
+            "bb_pos":   bb_pos,
+            "news":     news_headlines,
         }
     except Exception as exc:
         logger.error("yfinance error (%s): %s", ticker_str, exc)
@@ -156,6 +223,30 @@ def format_commodity_data(data: dict) -> str:
         f"Зміна за 1 рік: {_pct(data['change_1y'])}",
         f"Максимум за 52 тижні: {_p(data['high_52w'])}",
         f"Мінімум за 52 тижні: {_p(data['low_52w'])}",
-        "=" * 40,
     ]
+
+    # Технічні індикатори
+    rsi = data.get("rsi")
+    if rsi is not None:
+        lines.append(f"RSI(14): {rsi} — {_rsi_label(rsi)}")
+
+    macd_res = data.get("macd")
+    if macd_res:
+        m, s, h = macd_res
+        direction = "бичачий ↑" if h > 0 else "ведмежий ↓"
+        lines.append(f"MACD: {m:+.4f} / Signal: {s:+.4f} / Hist: {h:+.4f} ({direction})")
+
+    bb = data.get("bb_pos")
+    if bb is not None:
+        bb_desc = "біля верхньої межі" if bb > 75 else ("біля нижньої межі" if bb < 25 else "в середині")
+        lines.append(f"Bollinger Bands позиція: {bb:.0f}% ({bb_desc})")
+
+    # Новини
+    news = data.get("news", [])
+    if news:
+        lines.append("Останні новини:")
+        for headline in news:
+            lines.append(f"  • {headline}")
+
+    lines.append("=" * 40)
     return "\n".join(lines)

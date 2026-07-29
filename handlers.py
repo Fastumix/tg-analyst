@@ -2,13 +2,22 @@
 
 import logging
 from collections import defaultdict
+from typing import Optional
 
 from aiogram import Router
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.filters.command import CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
+import alerts
+import charts
 import claude_client
 import coingecko
 import scanner
@@ -142,10 +151,18 @@ async def cmd_reset(message: Message) -> None:
     await message.answer("✅ Історію розмови очищено.", parse_mode=ParseMode.HTML)
 
 
-async def _perform_analysis(query: str, user_id: int) -> tuple[str, str]:
-    """Завантажує дані і генерує аналіз. Повертає (found_note, analysis_html)."""
+async def _perform_analysis(
+    query: str, user_id: int
+) -> tuple[str, str, Optional[str], str]:
+    """Завантажує дані і генерує аналіз.
+
+    Повертає (found_note, analysis_html, chart_yf_ticker, chart_name).
+    chart_yf_ticker — тикер для побудови графіку (None якщо невідомий).
+    """
     market_data_text = ""
     found_note = ""
+    chart_ticker: Optional[str] = None
+    chart_name: str = query
 
     yf_ticker = yahoo_finance.find_ticker(query)
     if yf_ticker:
@@ -156,6 +173,8 @@ async def _perform_analysis(query: str, user_id: int) -> tuple[str, str]:
                 f"📡 <b>Дані завантажено:</b> {yf_data['name_uk']} "
                 f"({yf_data['ticker']}) via Yahoo Finance\n\n"
             )
+            chart_ticker = yf_data["ticker"]
+            chart_name = yf_data["name_uk"]
         else:
             found_note = f"⚠️ Не вдалося отримати дані для <b>{query}</b>. Аналіз на основі загальних знань.\n\n"
     else:
@@ -173,6 +192,11 @@ async def _perform_analysis(query: str, user_id: int) -> tuple[str, str]:
                     f"⚠️ Актив <b>{coin_info['name']}</b> знайдено, "
                     "але ринкові дані недоступні.\n\n"
                 )
+            # Спробуємо знайти тикер на Yahoo Finance для графіку
+            symbol = coin_info.get("symbol", "").upper()
+            if symbol:
+                chart_ticker = f"{symbol}-USD"
+                chart_name = coin_info["name"]
         else:
             found_note = f"⚠️ Актив <b>{query}</b> не знайдено. Аналіз на основі загальних знань.\n\n"
 
@@ -186,7 +210,7 @@ async def _perform_analysis(query: str, user_id: int) -> tuple[str, str]:
     analysis_html = md_to_html(analysis_raw)
     _append_history(user_id, "user", user_prompt)
     _append_history(user_id, "assistant", analysis_raw)
-    return found_note, analysis_html
+    return found_note, analysis_html, chart_ticker, chart_name
 
 
 @router.message(Command("analyze"))
@@ -203,7 +227,7 @@ async def cmd_analyze(message: Message, command: CommandObject) -> None:
     user_id = message.from_user.id  # type: ignore[union-attr]
     processing_msg = await message.answer("⏳ Шукаю дані та формую аналіз...")
     try:
-        found_note, analysis_html = await _perform_analysis(query, user_id)
+        found_note, analysis_html, chart_ticker, chart_name = await _perform_analysis(query, user_id)
     except Exception as exc:
         logger.error("Analysis error in /analyze: %s", exc)
         await processing_msg.delete()
@@ -213,6 +237,15 @@ async def cmd_analyze(message: Message, command: CommandObject) -> None:
         )
         return
     await processing_msg.delete()
+    # Надсилаємо графік перед аналізом
+    if chart_ticker:
+        chart_bytes = await charts.create_chart(chart_ticker, chart_name)
+        if chart_bytes:
+            await message.answer_photo(
+                photo=BufferedInputFile(chart_bytes, filename="chart.png"),
+                caption=f"📈 <b>{chart_name}</b> — 3 місяці · RSI(14)",
+                parse_mode=ParseMode.HTML,
+            )
     await _send_html(message, found_note + analysis_html)
 
 
@@ -224,7 +257,7 @@ async def callback_analyze(callback: CallbackQuery) -> None:
     user_id = callback.from_user.id  # type: ignore[union-attr]
     processing_msg = await callback.message.answer("⏳ Шукаю дані та формую аналіз...")  # type: ignore[union-attr]
     try:
-        found_note, analysis_html = await _perform_analysis(query, user_id)
+        found_note, analysis_html, chart_ticker, chart_name = await _perform_analysis(query, user_id)
     except Exception as exc:
         logger.error("Analysis error in callback: %s", exc)
         await processing_msg.delete()
@@ -234,6 +267,14 @@ async def callback_analyze(callback: CallbackQuery) -> None:
         )
         return
     await processing_msg.delete()
+    if chart_ticker:
+        chart_bytes = await charts.create_chart(chart_ticker, chart_name)
+        if chart_bytes:
+            await callback.message.answer_photo(  # type: ignore[union-attr]
+                photo=BufferedInputFile(chart_bytes, filename="chart.png"),
+                caption=f"📈 <b>{chart_name}</b> — 3 місяці · RSI(14)",
+                parse_mode=ParseMode.HTML,
+            )
     await _send_html(callback.message, found_note + analysis_html)  # type: ignore[union-attr]
 
 
@@ -301,6 +342,104 @@ async def cmd_autoscan(message: Message, command: CommandObject) -> None:
         return
     await processing_msg.delete()
     await _send_html(message, result_html)
+
+
+@router.message(Command("alert"))
+async def cmd_alert(message: Message, command: CommandObject) -> None:
+    """
+    /alert gold > 3500    — встановити алерт
+    /alert bitcoin < 50000
+    /alert off / clear    — видалити всі свої алерти
+    """
+    chat_id = message.chat.id
+    arg = (command.args or "").strip()
+
+    if not arg:
+        await message.answer(
+            "💡 <b>Як використовувати алерти:</b>\n\n"
+            "<code>/alert gold &gt; 3500</code>  — сповістити коли золото &gt; $3500\n"
+            "<code>/alert bitcoin &lt; 50000</code>  — коли Bitcoin &lt; $50 000\n"
+            "<code>/alert oil &gt; 80</code>\n\n"
+            "<code>/alert off</code> — видалити всі ваші алерти\n"
+            "<code>/alerts</code> — переглянути активні алерти",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg.lower() in ("off", "clear", "скасувати", "видалити"):
+        removed = alerts.remove_all(chat_id)
+        if removed:
+            await message.answer(f"🗑 Видалено <b>{removed}</b> алерт(ів).", parse_mode=ParseMode.HTML)
+        else:
+            await message.answer("ℹ️ У вас немає активних алертів.", parse_mode=ParseMode.HTML)
+        return
+
+    parsed = alerts.parse_alert_args(arg)
+    if not parsed:
+        await message.answer(
+            "❌ Невірний формат. Приклад: <code>/alert gold &gt; 3500</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    asset_key, operator, threshold = parsed
+
+    # Шукаємо актив щоб отримати правильну назву і тикер
+    ticker_display = asset_key.upper()
+    asset_name = asset_key
+
+    yf_ticker = yahoo_finance.find_ticker(asset_key)
+    if yf_ticker:
+        from yahoo_finance import TICKER_INFO
+        info = TICKER_INFO.get(yf_ticker, {})
+        asset_name = info.get("name_uk", yf_ticker)
+        ticker_display = yf_ticker
+    else:
+        coin = await coingecko.search_coin(asset_key)
+        if coin:
+            asset_name = coin["name"]
+            ticker_display = coin["symbol"].upper()
+        else:
+            await message.answer(
+                f"❌ Актив <b>{asset_key}</b> не знайдено.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+    alerts.add_alert(chat_id, asset_key, asset_name, ticker_display, operator, threshold)
+    op_word = "вище" if operator == ">" else "нижче"
+    await message.answer(
+        f"✅ <b>Алерт встановлено!</b>\n\n"
+        f"Актив: <b>{asset_name}</b> ({ticker_display})\n"
+        f"Умова: ціна {op_word} <code>${threshold:,.2f}</code>\n\n"
+        f"ℹ️ Перевірка кожні 5 хвилин. Переглянути: /alerts",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@router.message(Command("alerts"))
+async def cmd_alerts(message: Message) -> None:
+    """Список активних цінових алертів користувача."""
+    chat_id = message.chat.id
+    user_alerts = alerts.list_alerts(chat_id)
+
+    if not user_alerts:
+        await message.answer(
+            "📭 У вас немає активних алертів.\n\n"
+            "Приклад: <code>/alert gold &gt; 3500</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lines = ["📋 <b>Ваші активні алерти:</b>\n"]
+    for i, a in enumerate(user_alerts, 1):
+        op_word = "вище" if a.operator == ">" else "нижче"
+        lines.append(
+            f"{i}. <b>{a.name}</b> ({a.ticker}): "
+            f"ціна {op_word} <code>${a.threshold:,.2f}</code>"
+        )
+    lines.append("\n<code>/alert off</code> — видалити всі")
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 @router.message()

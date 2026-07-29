@@ -3,7 +3,8 @@
 import re
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Path, Query
+from aiogram.types import Update
+from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -192,8 +193,31 @@ async def _run_analysis(query: str) -> AnalyzeResponse:
         raise HTTPException(status_code=503, detail=f"AI service unavailable: {exc}") from exc
 
     return AnalyzeResponse(
-        asset_found=coin_info is not None,
+        asset_found=asset_info is not None,
         asset=asset_info,
         market_data_raw=market_data_text or None,
         analysis=_strip_html(analysis_raw),
     )
+
+
+# ── Telegram Webhook ──────────────────────────────────────────────────────────
+
+@app.post(
+    "/tg-webhook",
+    include_in_schema=False,
+)
+async def tg_webhook(request: Request) -> dict:
+    """
+    Endpoint для Telegram webhook-режиму.
+    Вмикається автоматично при заданні WEBHOOK_URL у .env.
+    Потребує щоб bot і dp були збережені в app.state (виконується в main.py).
+    """
+    bot = getattr(request.app.state, "bot", None)
+    dp  = getattr(request.app.state, "dp",  None)
+    if bot is None or dp is None:
+        raise HTTPException(status_code=503, detail="Bot not initialized in webhook mode")
+
+    data   = await request.json()
+    update = Update.model_validate(data)
+    await dp.feed_update(bot, update)
+    return {"ok": True}
